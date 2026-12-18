@@ -154,6 +154,135 @@ unsafe fn try_pushdown_ltree_descendant(
     })
 }
 
+/// Pushdown of the PostgreSQL operator `<@ (anyelement, anymultirange)` when the element is a
+/// `bigint` fast field and the multirange is an `int8multirange`.
+///
+/// ```sql
+/// division_number <@ (select current_ranges())
+/// ```
+///
+/// becomes the moral equivalent of:
+///
+/// ```sql
+/// key_field @@@ paradedb.range_set('division_number', (select current_ranges()))
+/// ```
+///
+/// The query reads the fast field column one time for all the ranges. A right side with an
+/// uncorrelated sub-select becomes [`Qual::Expr`], and the scan solves it one time when it starts.
+///
+/// Returns `None` if:
+/// - the right side is not an `int8multirange`, or is a NULL constant;
+/// - the left side is not an indexed `bigint` fast field.
+unsafe fn try_pushdown_range_set(
+    context: &PlannerContext,
+    rti: pg_sys::Index,
+    opexpr: &OpExpr,
+    lhs: *mut pg_sys::Node,
+    rhs: *mut pg_sys::Node,
+    indexrel: &PgSearchRelation,
+) -> Option<Qual> {
+    if pg_sys::exprType(lhs) != pg_sys::INT8OID
+        || pg_sys::exprType(rhs) != pg_sys::INT8MULTIRANGEOID
+    {
+        return None;
+    }
+
+    // `NOT (field <@ NULL)` is NULL in SQL, but the negation of an empty query matches all
+    // documents. Leave a NULL constant to PostgreSQL.
+    if nodecast!(Const, rhs).is_some_and(|c| (*c).constisnull) {
+        return None;
+    }
+
+    let pushdown = PushdownField::try_new_with_context(context.var_context(), lhs, indexrel)?;
+    let search_field = pushdown.search_field();
+    if !search_field.is_fast()
+        || !matches!(
+            search_field.field_entry().field_type(),
+            tantivy::schema::FieldType::I64(_)
+        )
+    {
+        return None;
+    }
+
+    if pushdown.varno() != rti {
+        return Some(Qual::ExternalVar);
+    }
+
+    let funcexpr = make_range_set_funcexpr(&pushdown.attname(), opexpr, rhs)?;
+    if !funcexpr.is_complex() {
+        Some(Qual::PushdownExpr { funcexpr })
+    } else {
+        Some(Qual::Expr {
+            node: funcexpr.cast(),
+            expr_desc: deparse_expr(Some(context), indexrel, funcexpr.cast()),
+        })
+    }
+}
+
+/// The function `paradedb.range_set(paradedb.fieldname, anyelement)`.
+pub unsafe fn range_set_procoid() -> Option<pg_sys::Oid> {
+    lookup_procoid(
+        c"paradedb",
+        c"range_set",
+        &[lookup_typoid(c"paradedb", c"fieldname")?, pg_sys::ANYELEMENTOID],
+    )
+}
+
+/// If `node` is `paradedb.range_set(<field>, <ranges>)`, returns a copy that calls
+/// `pdb.range_set_complement(<field>, <ranges>)`, the negation with the NULL semantics of SQL.
+pub unsafe fn range_set_complement_funcexpr(
+    node: *mut pg_sys::Node,
+) -> Option<*mut pg_sys::FuncExpr> {
+    let funcexpr = nodecast!(FuncExpr, node)?;
+    if Some((*funcexpr).funcid) != range_set_procoid() {
+        return None;
+    }
+    let complement_procoid = lookup_procoid(
+        c"pdb",
+        c"range_set_complement",
+        &[lookup_typoid(c"paradedb", c"fieldname")?, pg_sys::ANYELEMENTOID],
+    )?;
+    let copy: *mut pg_sys::FuncExpr = pg_sys::copyObjectImpl(funcexpr.cast()).cast();
+    (*copy).funcid = complement_procoid;
+    Some(copy)
+}
+
+/// Builds `paradedb.range_set(<field>, <multirange>)`.
+unsafe fn make_range_set_funcexpr(
+    field: &FieldName,
+    opexpr: &OpExpr,
+    value: *mut pg_sys::Node,
+) -> Option<*mut pg_sys::FuncExpr> {
+    let funcid = range_set_procoid()?;
+
+    let funcexpr: *mut pg_sys::FuncExpr = pg_sys::palloc0(size_of::<pg_sys::FuncExpr>()).cast();
+    (*funcexpr).xpr.type_ = pg_sys::NodeTag::T_FuncExpr;
+    (*funcexpr).funcid = funcid;
+    (*funcexpr).funcresulttype = searchqueryinput_typoid();
+    (*funcexpr).funcretset = false;
+    (*funcexpr).funcvariadic = false;
+    (*funcexpr).funcformat = pg_sys::CoercionForm::COERCE_EXPLICIT_CALL;
+    (*funcexpr).funccollid = pg_sys::InvalidOid;
+    (*funcexpr).inputcollid = opexpr.inputcollid();
+    (*funcexpr).location = opexpr.location();
+
+    let fieldname = pg_sys::makeConst(
+        fieldname_typoid(),
+        -1,
+        pg_sys::InvalidOid,
+        -1,
+        field.clone().into_datum().unwrap(),
+        false,
+        false,
+    );
+    let mut args = PgList::<pg_sys::Node>::new();
+    args.push(fieldname.cast());
+    args.push(value);
+    (*funcexpr).args = args.into_pg();
+
+    Some(funcexpr)
+}
+
 #[derive(Debug, Clone)]
 pub struct PushdownField {
     field_name: FieldName,
@@ -273,6 +402,13 @@ pub unsafe fn try_build_pushdown_qual(
 
     if let Some(qual) = try_build_const_bool_qual(opexpr_node) {
         return Some(qual);
+    }
+
+    // `field <@ int8multirange` lowers to one range set query on the fast field.
+    if matches!(opexpr, OpExpr::Single(_))
+        && opexpr.opno() == pg_sys::Oid::from(pg_sys::OID_MULTIRANGE_ELEM_CONTAINED_OP)
+    {
+        return try_pushdown_range_set(context, rti, &opexpr, lhs, rhs, indexrel);
     }
 
     // ltree descendant operator: `path <@ 'Top.Science'::ltree` lowers to a

@@ -276,6 +276,137 @@ mod pdb {
         }
     }
 
+    unsafe extern "C-unwind" {
+        // From `utils/multirangetypes.h`, which the pgrx bindings do not include.
+        fn multirange_deserialize(
+            rangetyp: *mut pgrx::pg_sys::TypeCacheEntry,
+            multirange: *const std::ffi::c_void,
+            range_count: *mut i32,
+            ranges: *mut *mut *mut pgrx::pg_sys::RangeType,
+        );
+    }
+
+    /// Reads an `int8multirange` datum as a list of `(lower, upper)` ranges, with both bounds
+    /// included. An unbounded side becomes `i64::MIN` or `i64::MAX`.
+    unsafe fn int8multirange_ranges(datum: pgrx::pg_sys::Datum) -> Vec<(i64, i64)> {
+        use pgrx::FromDatum;
+        use pgrx::pg_sys;
+
+        let multirange = pg_sys::pg_detoast_datum(datum.cast_mut_ptr());
+        let multirange_typcache = pg_sys::lookup_type_cache(
+            pg_sys::INT8MULTIRANGEOID,
+            pg_sys::TYPECACHE_MULTIRANGE_INFO as i32,
+        );
+        let range_typcache = (*multirange_typcache).rngtype;
+        let mut count = 0i32;
+        let mut ranges: *mut *mut pg_sys::RangeType = std::ptr::null_mut();
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            multirange_deserialize(range_typcache, multirange.cast(), &mut count, &mut ranges)
+        });
+
+        let mut result = Vec::with_capacity(count.max(0) as usize);
+        for index in 0..count.max(0) as usize {
+            let range = *ranges.add(index);
+            let mut lower = pg_sys::RangeBound::default();
+            let mut upper = pg_sys::RangeBound::default();
+            let mut empty = false;
+            pg_sys::range_deserialize(range_typcache, range, &mut lower, &mut upper, &mut empty);
+            if empty {
+                continue;
+            }
+            let lower_value = if lower.infinite {
+                i64::MIN
+            } else {
+                let value = i64::from_datum(lower.val, false).unwrap();
+                if lower.inclusive {
+                    value
+                } else {
+                    match value.checked_add(1) {
+                        Some(value) => value,
+                        None => continue,
+                    }
+                }
+            };
+            let upper_value = if upper.infinite {
+                i64::MAX
+            } else {
+                let value = i64::from_datum(upper.val, false).unwrap();
+                if upper.inclusive {
+                    value
+                } else {
+                    match value.checked_sub(1) {
+                        Some(value) => value,
+                        None => continue,
+                    }
+                }
+            };
+            if lower_value <= upper_value {
+                result.push((lower_value, upper_value));
+            }
+        }
+        result
+    }
+
+    /// Matches a `bigint` fast field value that is inside any range of an `int8multirange`.
+    /// A NULL or empty multirange matches no row.
+    ///
+    /// ```sql
+    /// SELECT * FROM t WHERE division_number @@@ pdb.range_set('{[1,5),[10,20)}'::int8multirange);
+    /// ```
+    #[builder_fn]
+    #[pg_extern(immutable, parallel_safe, name = "range_set")]
+    pub fn range_set(ranges: Option<AnyElement>) -> pdb::Query {
+        let Some(ranges) = ranges else {
+            return pdb::Query::Empty;
+        };
+        if ranges.oid() != pgrx::pg_sys::INT8MULTIRANGEOID {
+            pgrx::error!("range_set needs an int8multirange value");
+        }
+        let ranges = unsafe { int8multirange_ranges(ranges.datum()) };
+        if ranges.is_empty() {
+            return pdb::Query::Empty;
+        }
+        pdb::Query::RangeSet { ranges }
+    }
+
+    /// The negation of `range_set` that the planner uses for `NOT (field <@ ranges)`. It matches
+    /// a value outside each range. Like SQL, it matches no row for a NULL value or a NULL
+    /// multirange.
+    #[pg_extern(immutable, parallel_safe, name = "range_set_complement")]
+    pub fn range_set_complement(
+        field: crate::api::FieldName,
+        ranges: Option<AnyElement>,
+    ) -> crate::query::SearchQueryInput {
+        let query = match ranges {
+            None => pdb::Query::Empty,
+            Some(ranges) => {
+                if ranges.oid() != pgrx::pg_sys::INT8MULTIRANGEOID {
+                    pgrx::error!("range_set_complement needs an int8multirange value");
+                }
+                let ranges = crate::query::range_set::normalize_ranges(unsafe {
+                    int8multirange_ranges(ranges.datum())
+                });
+                let mut complement = Vec::with_capacity(ranges.len() + 1);
+                let mut next = i64::MIN as i128;
+                for (lower, upper) in ranges {
+                    if (lower as i128) > next {
+                        complement.push((next as i64, lower - 1));
+                    }
+                    next = upper as i128 + 1;
+                }
+                if next <= i64::MAX as i128 {
+                    complement.push((next as i64, i64::MAX));
+                }
+                if complement.is_empty() {
+                    pdb::Query::Empty
+                } else {
+                    pdb::Query::RangeSet { ranges: complement }
+                }
+            }
+        };
+        crate::query::pdb_query::to_search_query_input(field, query)
+    }
+
     #[builder_fn]
     #[pg_extern(immutable, parallel_safe, name = "range")]
     pub fn range_numeric(range: Range<AnyNumeric>) -> pdb::Query {

@@ -508,7 +508,31 @@ fn negated_search_query_input_with_context(
             }
         }
         Qual::OpExpr { .. } => negate_fielded_input(SearchQueryInput::from(qual), ctx),
+        Qual::PushdownExpr { .. } | Qual::Expr { .. } => match range_set_complement_of(qual) {
+            // `NOT (field <@ ranges)` is NULL for a NULL field or NULL ranges, so it uses the
+            // complement of the ranges and not a negation of the match set.
+            Some(complement) => SearchQueryInput::from(&complement),
+            None => generic_negation(SearchQueryInput::from(qual)),
+        },
         _ => generic_negation(SearchQueryInput::from(qual)),
+    }
+}
+
+/// The negation of a pushed-down `field <@ int8multirange`, if `qual` is one.
+fn range_set_complement_of(qual: &Qual) -> Option<Qual> {
+    use crate::postgres::customscan::pushdown::range_set_complement_funcexpr;
+    match qual {
+        Qual::PushdownExpr { funcexpr } => unsafe {
+            range_set_complement_funcexpr((*funcexpr).cast())
+                .map(|funcexpr| Qual::PushdownExpr { funcexpr })
+        },
+        Qual::Expr { node, expr_desc } => unsafe {
+            range_set_complement_funcexpr(*node).map(|funcexpr| Qual::Expr {
+                node: funcexpr.cast(),
+                expr_desc: format!("NOT ({expr_desc})"),
+            })
+        },
+        _ => None,
     }
 }
 

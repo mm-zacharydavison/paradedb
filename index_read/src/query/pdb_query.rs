@@ -401,6 +401,11 @@ pub mod pdb {
         RangeTerm {
             value: PdbOwnedValue,
         },
+        /// Matches a document if its `i64` fast field value is inside any of the ranges.
+        /// Each range is `(lower, upper)`, with both bounds included.
+        RangeSet {
+            ranges: Vec<(i64, i64)>,
+        },
         RangeWithin {
             #[serde(
                 serialize_with = "serialize_bound",
@@ -800,6 +805,7 @@ impl pdb::Query {
             pdb::Query::RangeTerm { value } => {
                 range_term(&field, schema, index_created_by_version, &value)?
             }
+            pdb::Query::RangeSet { ranges } => range_set(&field, schema, ranges)?,
             pdb::Query::RangeWithin {
                 lower_bound,
                 upper_bound,
@@ -859,6 +865,7 @@ impl pdb::Query {
             | pdb::Query::RangeContains { .. }
             | pdb::Query::RangeIntersects { .. }
             | pdb::Query::RangeTerm { .. }
+            | pdb::Query::RangeSet { .. }
             | pdb::Query::RangeWithin { .. }
             | pdb::Query::Regex { .. }
             | pdb::Query::StoredRange { .. }
@@ -912,6 +919,7 @@ impl pdb::Query {
             | pdb::Query::RangeContains { .. }
             | pdb::Query::RangeIntersects { .. }
             | pdb::Query::RangeTerm { .. }
+            | pdb::Query::RangeSet { .. }
             | pdb::Query::RangeWithin { .. }
             | pdb::Query::FastFieldRangeWeight { .. }
             | pdb::Query::Regex { .. }
@@ -3126,6 +3134,32 @@ fn fuzzy_term_query(
     } else {
         FuzzyTermQuery::new(term, distance, transposition_cost_one)
     }
+}
+
+/// Builds the Tantivy query for [`pdb::Query::RangeSet`]. The field must be an `i64` fast field.
+fn range_set(
+    field: &FieldName,
+    schema: &SearchIndexSchema,
+    ranges: Vec<(i64, i64)>,
+) -> anyhow::Result<Box<dyn TantivyQuery>> {
+    let search_field = schema
+        .search_field(field.root())
+        .ok_or(QueryError::NonIndexedField(field.clone()))?;
+    anyhow::ensure!(
+        field.path().is_none()
+            && search_field.is_fast()
+            && matches!(search_field.field_entry().field_type(), FieldType::I64(_)),
+        "range_set field '{field}' must be a bigint field with 'fast=true'"
+    );
+    let ranges = crate::query::range_set::normalize_ranges(ranges);
+    if ranges.is_empty() {
+        return Ok(Box::new(EmptyQuery));
+    }
+    Ok(Box::new(crate::query::range_set::RangeSetQuery::new(
+        search_field.field(),
+        field.root(),
+        ranges,
+    )))
 }
 
 fn fast_field_range_weight(
