@@ -3365,6 +3365,7 @@ fn base_query_has_search_predicates(
         | SearchQueryInput::FieldedQuery { query: pdb::Query::RangeContains { .. }, .. }
         | SearchQueryInput::FieldedQuery { query: pdb::Query::RangeIntersects { .. }, .. }
         | SearchQueryInput::FieldedQuery { query: pdb::Query::RangeTerm { .. }, .. }
+        | SearchQueryInput::FieldedQuery { query: pdb::Query::RangeSet { .. }, .. }
         | SearchQueryInput::FieldedQuery { query: pdb::Query::RangeWithin { .. }, .. }
         | SearchQueryInput::FieldedQuery { query: pdb::Query::Exists, .. }
         | SearchQueryInput::FieldedQuery { query: pdb::Query::FastFieldRangeWeight { .. }, .. }
